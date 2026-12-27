@@ -11,16 +11,17 @@ import json
 import logging
 import random
 import ssl
+import threading
 import time
 from types import TracebackType
 from typing import Any, ClassVar, Protocol, Self
 
 import aiohttp
 from aiolimiter import AsyncLimiter
-from azure.servicebus.aio import ServiceBusClient
-from azure.servicebus.exceptions import MessageAlreadySettled, ServiceBusError
+from proton import Delivery, SSLDomain
+from proton.handlers import MessagingHandler
+from proton.reactor import Container
 import pydantic
-
 from pyzaptec.const import (
     API_RATELIMIT_MAX_REQUEST_RATE,
     API_RATELIMIT_PERIOD,
@@ -67,8 +68,8 @@ TDict = dict[str, TValue]
 StreamCallback = Callable[[dict], Awaitable[None]]
 
 STREAM_TRANSIENT_ERRORS: tuple[type[Exception], ...] = (
-    ServiceBusError,
-    MessageAlreadySettled,  # a ValueError, not a ServiceBusError
+    # ServiceBusError,
+    # MessageAlreadySettled,  # a ValueError, not a ServiceBusError
     OSError,  # includes ConnectionError
     TimeoutError,
     aiohttp.ClientError,
@@ -81,6 +82,96 @@ class TLogExc(Protocol):
     """Protocol for exceptions that are logged and returned."""
 
     def __call__(self, exc: Exception) -> Exception: ...  # noqa: D102
+
+
+class ZaptecStreamHandler(MessagingHandler):
+    """Qpid Proton AMQP stream handler."""
+
+    def __init__(
+        self,
+        host: str,
+        username: str,
+        password: str,
+        topic: str,
+        subscription: str,
+        loop: asyncio.AbstractEventLoop,
+        process_message: Callable[[bytes], Any],
+        on_connect: Callable[[], None] | None = None,
+    ) -> None:
+        """Initialize the stream handler."""
+        super().__init__()
+
+        self.host = host
+        self.username = username
+        self.password = password
+        self.topic = topic
+        self.subscription = subscription
+        self.loop = loop
+        self.process_message = process_message
+        self.on_connect = on_connect
+
+        self.connection = None
+        self.receiver = None
+
+    def on_start(self, event) -> None:
+        """Establish the AMQP connection and create the receiver."""
+
+        ssl_domain = SSLDomain(SSLDomain.MODE_CLIENT)
+        ssl_domain.set_peer_authentication(SSLDomain.VERIFY_PEER)
+
+        self.connection = event.container.connect(
+            url=f"amqps://{self.host}:5671",
+            user=self.username,
+            password=self.password,
+            ssl_domain=ssl_domain,
+        )
+
+        # AMQP subscription address.
+        address = f"{self.topic}/Subscriptions/{self.subscription}"
+
+        self.receiver = event.container.create_receiver(
+            self.connection,
+            address,
+        )
+
+    def on_link_opened(self, event) -> None:
+        """Called when the receiver link has been opened."""
+
+        if self.on_connect:
+            self.loop.call_soon_threadsafe(self.on_connect)
+
+    def on_message(self, event) -> None:
+        """Process and acknowledge an incoming message."""
+
+        try:
+            body = event.message.body
+
+            if isinstance(body, bytes):
+                binmsg = body
+            elif isinstance(body, bytearray):
+                binmsg = bytes(body)
+            elif isinstance(body, (list, tuple)):
+                binmsg = b"".join(body)
+            else:
+                raise TypeError(f"Unexpected message body type: {type(body).__name__}")
+
+            # Process on the asyncio event loop, allowing async callbacks.
+            future = asyncio.run_coroutine_threadsafe(
+                self.process_message(binmsg),
+                self.loop,
+            )
+
+            # Wait until processing is complete before acknowledging.
+            future.result()
+
+        except Exception:
+            _LOGGER.exception("Couldn't process stream message")
+            _LOGGER.debug("Message: %s", locals().get("binmsg", "<unknown>"))
+
+        finally:
+            # Accept the message so that the stream continues.
+            event.delivery.update(Delivery.ACCEPTED)
+            event.delivery.settle()
 
 
 class ZaptecBase(Mapping[str, TValue]):
@@ -249,8 +340,12 @@ class Installation(ZaptecBase):
         self.connection_details = None
         self.chargers: list[Charger] = []
         self._stream_task = None
-        self._stream_receiver = None
         self._stream_running = False
+
+        self._stream_container = None
+        self._stream_connection = None
+        self._stream_thread = None
+        self._stream_stop = threading.Event()
 
     async def build(self) -> None:
         """Build the installation object hierarchy."""
@@ -420,8 +515,8 @@ class Installation(ZaptecBase):
         ssl_context: ssl.SSLContext | None = None,
         on_connect: Callable[[], None] | None = None,
     ) -> None:
-        """Main stream handler."""
-        # Already running?
+        """Main stream handler using Qpid Proton."""
+
         if self._stream_running:
             raise RuntimeError(
                 "Stream already running. Call cancel_stream() before starting a new stream."
@@ -429,97 +524,108 @@ class Installation(ZaptecBase):
         try:
             self._stream_running = True
 
-            # Get connection details
+            # Get connection details.
             try:
                 conf = await self.live_stream_connection_details()
             except RequestError as err:
                 if err.error_code != HTTPStatus.FORBIDDEN:
                     raise
                 _LOGGER.warning(
-                    "Failed to get live stream info. "
-                    "Check if user have access in the zaptec portal"
+                    "Failed to get live stream info. Check if user have access in the zaptec portal"
                 )
                 return
 
-            # Open the connection
-            constr = (
-                f"Endpoint=sb://{conf['Host']}/;"
-                f"SharedAccessKeyName={conf['Username']};"
-                f"SharedAccessKey={conf['Password']}"
-            )
-            kw = {}
-            if ssl_context:
-                kw["ssl_context"] = ssl_context
-            servicebus_client = ServiceBusClient.from_connection_string(conn_str=constr, **kw)
-            obfuscated = constr.replace(conf["Password"], "********").replace(
-                conf["Username"], "********"
-            )
-            _LOGGER.debug("Connecting to servicebus using %s", obfuscated)
-
-            self._stream_receiver = None
-            async with servicebus_client:
-                receiver = await asyncio.to_thread(
-                    servicebus_client.get_subscription_receiver,
-                    topic_name=conf["Topic"],
-                    subscription_name=conf["Subscription"],
+            # Proton uses its own SSL implementation.
+            # A Python ssl.SSLContext cannot be passed directly to Proton.
+            if ssl_context is not None:
+                _LOGGER.warning(
+                    "Custom ssl.SSLContext is not supported by python-qpid-proton. "
+                    "Using Proton's default TLS configuration."
                 )
-                _LOGGER.info("Running service bus stream for %s", self.qual_id)
-                # Store the receiver in order to close it and cancel this stream
-                self._stream_receiver = receiver
-                async with receiver:
-                    if on_connect:
-                        on_connect()
-                    async for msg in receiver:
-                        # For the exception in case it fails before setting the value
-                        binmsg = "<unknown>"
-                        try:
-                            # After some blind research it seems the messages
-                            # are encoded with .NET binary xml format (MC-NBFX)
-                            # https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-nbfx
-                            # Surprisingly there doesn't seem to be any py libries
-                            # for that, so a small scaled down version is added
-                            # here.
-                            binmsg = b"".join(msg.body)
 
-                            # Decode MC-NBFX message
-                            obj = mc_nbfx_decoder(binmsg)
+            _LOGGER.debug(
+                "Connecting to amqp using "
+                "Endpoint=amqps://%s:5671/;Username=********;Password=********",
+                conf["Host"],
+            )
 
-                            # Convert the json payload
-                            json_result = json.loads(obj[0]["text"])
+            self._stream_stop.clear()
 
-                            # Log the message
-                            self._stream_log(json_result.copy())
+            # Process messages on the asyncio event loop.
+            async def process_message(binmsg: bytes) -> None:
+                try:
+                    # Decode MC-NBFX message.
+                    obj = mc_nbfx_decoder(binmsg)
 
-                            # Send result to the stream update method.
-                            self.stream_update(json_result.copy())
+                    # Convert JSON payload.
+                    json_result = json.loads(obj[0]["text"])
 
-                            # Execute the callback.
-                            if cb:
-                                await cb(json_result)
+                    # Log the message.
+                    self._stream_log(json_result.copy())
 
-                        except Exception:
-                            _LOGGER.exception("Couldn't process stream message")
-                            _LOGGER.debug("Message: %s", binmsg)
-                            # Pass the message as the stream must continue.
+                    # Send result to the stream update method.
+                    self.stream_update(json_result.copy())
 
-                        # remove the msg from the "queue"
-                        await receiver.complete_message(msg)
+                    # Execute callback.
+                    if cb:
+                        await cb(json_result)
+
+                except Exception:
+                    _LOGGER.exception("Couldn't process stream message")
+                    _LOGGER.debug("Message: %s", binmsg)
+
+            handler = ZaptecStreamHandler(
+                host=conf["Host"],
+                username=conf["Username"],
+                password=conf["Password"],
+                topic=conf["Topic"],
+                subscription=conf["Subscription"],
+                loop=asyncio.get_running_loop(),
+                process_message=process_message,
+                on_connect=on_connect,
+            )
+
+            _LOGGER.info("Running AMQP stream for %s", self.qual_id)
+
+            def run_container() -> None:
+                """Run the Proton container in a dedicated thread."""
+
+                container = Container(handler)
+                self._stream_container = container
+
+                try:
+                    container.run()
+                except Exception:
+                    if not self._stream_stop.is_set():
+                        _LOGGER.exception("AMQP stream connection failed")
+                finally:
+                    self._stream_container = None
+
+            self._stream_thread = asyncio.create_task(asyncio.to_thread(run_container))
+
+            await self._stream_thread
 
         finally:
-            # Cleanup
-            self._stream_receiver = None
+            self._stream_container = None
+            self._stream_thread = None
             self._stream_running = False
-            _LOGGER.info("Servicebus stream stopped for %s", self.qual_id)
+            _LOGGER.info("AMQP stream stopped for %s", self.qual_id)
 
     async def stream_close(self) -> None:
-        """Close the stream receiver."""
-        try:
-            if self._stream_receiver is not None:
-                await self._stream_receiver.close()
-        except ServiceBusError:
-            # This happens if the receiver is in the process of setting up
-            # or closing when are trying to close it.
-            pass
+        """Stop the Proton stream container."""
+
+        self._stream_stop.set()
+
+        container = self._stream_container
+
+        if container is not None:
+            try:
+                container.stop()
+            except Exception:
+                _LOGGER.debug(
+                    "Proton container was already stopping",
+                    exc_info=True,
+                )
 
     async def cancel_stream(self) -> None:
         """Cancel the running stream task."""

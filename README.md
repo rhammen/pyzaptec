@@ -14,7 +14,7 @@ for polling and controlling supported devices.
 - Read charging status, current, voltage, power, energy, sessions, and device state.
 - Set available current for an entire installation or for individual phases.
 - Configure supported charger settings and switching from three-phase to one-phase charging.
-- Receive live charger updates through Azure Service Bus where available.
+- Receive live charger updates through AMQP 1.0 where available.
 - Receive decoded and normalized API values as in-place Python objects.
 
 Confirmed to work with:
@@ -353,7 +353,7 @@ underlying endpoint.
 
 ## Live updates
 
-An installation can start an Azure Service Bus live stream:
+An installation can start an AMQP live stream:
 
 ```python
 async def on_update(data: dict) -> None:

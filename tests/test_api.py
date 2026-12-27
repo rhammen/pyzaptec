@@ -39,7 +39,7 @@ async def test_api(zaptec_username: str, zaptec_password: str) -> None:
     """
 
     logging.basicConfig(level=logging.DEBUG)
-    logging.getLogger("azure").setLevel(logging.WARNING)
+    logging.getLogger("proton").setLevel(logging.WARNING)
 
     async with Zaptec(zaptec_username, zaptec_password) as zaptec:
         # Builds the interface.
