@@ -13,6 +13,35 @@ The package has no integration-framework dependencies. API access code and
 package data types belong in `src/pyzaptec/`; framework-specific adapters belong
 in applications that consume `pyzaptec`.
 
+
+## Versioning
+
+- The project follow [semantic versioning](https://semver.org/). It is important
+  that the version reflects the change impact.
+- Flag the changelog entry with version change kind (major, minor, patch) so
+  its clear what version change will be required when releasing
+- Don't update the project version in a feature PR
+
+
+## Stability
+
+- Consider deprecating a feature and schedule it for later removal. Do so by
+  adding the instructions on what to remove in this file and add the info about
+  it in the changelog along with a "deprecated" flag.
+
+
+## Documentation
+
+- Update `CHANGELOG.md` and fill in a short entry of the change under
+  "next version".
+- Format of changelog entries:
+    **flag**: Short change text (#PR)
+  Example
+    **minor**: Added new option to read the buffer (#12)
+- Document both API and behavioral changes.
+- Update the main user development manual in `README.md`.
+
+
 ## Setup
 
 The package requires Python 3.14.2 or newer.
@@ -25,17 +54,26 @@ uv sync --extra dev
 
 ## Test and lint
 
-Run all tests:
+Run the tests:
 
 ```bash
 ./scripts/test
 ```
 
-Skip tests that require live Zaptec credentials:
+Tests that log in to Zaptec are skipped by default. To include them, set
+`ZAPTEC_USERNAME` and `ZAPTEC_PASSWORD` and use `--api`:
 
 ```bash
-./scripts/test --skip-api
+./scripts/test --api
 ```
+
+The credentials can also be read from a `.env` file, which git ignores:
+
+```bash
+uv run --env-file .env pytest --api
+```
+
+CI doesn't run these tests, so run them before each release.
 
 Run linting and formatting:
 
@@ -51,6 +89,10 @@ To check without modifying files:
 
 The test command generates `htmlcov/` and `coverage.xml`. These generated
 reports are not required package sources.
+
+Running test and linting directly with `uv run ruff`, `uv run pytest` and
+`uv run mypy` can also be used.
+
 
 ## Logging
 
