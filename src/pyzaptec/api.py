@@ -19,10 +19,11 @@ from typing import Any, ClassVar, Protocol, Self, cast
 
 import aiohttp
 from aiolimiter import AsyncLimiter
-from proton import Delivery, SSLDomain
+from proton import Condition, Connection, Delivery, Receiver, SSLDomain
 from proton.handlers import MessagingHandler
 from proton.reactor import Container
 import pydantic
+
 from pyzaptec.const import (
     API_ARCHIVED_SESSIONS_DEFAULT_PERIOD,
     API_ARCHIVED_SESSIONS_PAGE_SIZE,
@@ -127,10 +128,11 @@ class ZaptecStreamHandler(MessagingHandler):
         self.process_message = process_message
         self.on_connect = on_connect
 
-        self.connection = None
-        self.receiver = None
+        self.connection: Connection | None = None
+        self.receiver: Receiver | None = None
+        self.error: str | None = None
 
-    def on_start(self, event) -> None:
+    def on_start(self, event: Any) -> None:
         """Establish the AMQP connection and create the receiver."""
 
         ssl_domain = SSLDomain(SSLDomain.MODE_CLIENT)
@@ -140,7 +142,11 @@ class ZaptecStreamHandler(MessagingHandler):
             url=f"amqps://{self.host}:5671",
             user=self.username,
             password=self.password,
+            # Azure also offers EXTERNAL, which Proton prefers but ignores the credentials
+            allowed_mechs="PLAIN",
             ssl_domain=ssl_domain,
+            # Zaptec requires new connection details for every connection
+            reconnect=False,
         )
 
         # AMQP subscription address.
@@ -151,13 +157,50 @@ class ZaptecStreamHandler(MessagingHandler):
             address,
         )
 
-    def on_link_opened(self, event) -> None:
+    def on_link_opened(self, event: Any) -> None:
         """Called when the receiver link has been opened."""
 
-        if self.on_connect:
+        # A refused link is opened without a source address, followed by an error
+        if self.on_connect and event.link.remote_source.address:
             self.loop.call_soon_threadsafe(self.on_connect)
 
-    def on_message(self, event) -> None:
+    def _disconnect(self, condition: Condition | None) -> None:
+        """Close the connection and keep the first error for stream_main()."""
+        if self.error is None and condition is not None:
+            self.error = f"{condition.name}: {condition.description}"
+        if self.connection is not None:
+            self.connection.close()
+
+    def on_transport_error(self, event: Any) -> None:
+        """Called on network and login errors."""
+        self._disconnect(event.transport.condition)
+
+    def on_connection_remote_close(self, event: Any) -> None:
+        """Called when the server closes the connection.
+
+        Proton doesn't report `amqp:connection:forced` as an error, because it
+        expects to reconnect by itself.
+        """
+        self._disconnect(event.connection.remote_condition)
+
+    def on_session_remote_close(self, event: Any) -> None:
+        """Called when the server closes the session."""
+        self._disconnect(event.session.remote_condition)
+
+    def on_link_remote_close(self, event: Any) -> None:
+        """Called when the server closes the link, e.g. when access is refused."""
+        self._disconnect(event.link.remote_condition)
+
+    def on_connection_error(self, event: Any) -> None:
+        """Skip Proton's own logging, which isn't redacted."""
+
+    def on_session_error(self, event: Any) -> None:
+        """Skip Proton's own logging, which isn't redacted."""
+
+    def on_link_error(self, event: Any) -> None:
+        """Skip Proton's own logging, which isn't redacted."""
+
+    def on_message(self, event: Any) -> None:
         """Process and acknowledge an incoming message."""
 
         try:
@@ -165,12 +208,14 @@ class ZaptecStreamHandler(MessagingHandler):
 
             if isinstance(body, bytes):
                 binmsg = body
-            elif isinstance(body, bytearray):
+            elif isinstance(body, (bytearray, memoryview)):
                 binmsg = bytes(body)
             elif isinstance(body, (list, tuple)):
                 binmsg = b"".join(body)
             else:
-                raise TypeError(f"Unexpected message body type: {type(body).__name__}")
+                raise TypeError(  # noqa: TRY301
+                    f"Unexpected message body type: {type(body).__name__}"
+                )
 
             # Process on the asyncio event loop, allowing async callbacks.
             future = asyncio.run_coroutine_threadsafe(
@@ -384,9 +429,9 @@ class Installation(ZaptecBase):
         self._stream_running = False
         self._firmware_warned: set[str] = set()
 
-        self._stream_container = None
+        self._stream_container: Container | None = None
         self._stream_connection = None
-        self._stream_thread = None
+        self._stream_thread: asyncio.Task[None] | None = None
         self._stream_stop = threading.Event()
 
     async def build(self) -> None:
@@ -561,6 +606,7 @@ class Installation(ZaptecBase):
             )
         try:
             self._stream_running = True
+            self._stream_stop.clear()
 
             # Get connection details.
             try:
@@ -586,8 +632,6 @@ class Installation(ZaptecBase):
                 "Endpoint=amqps://%s:5671/;Username=********;Password=********",
                 conf["Host"],
             )
-
-            self._stream_stop.clear()
 
             # Process messages on the asyncio event loop.
             async def process_message(binmsg: bytes) -> None:
@@ -632,16 +676,22 @@ class Installation(ZaptecBase):
                 self._stream_container = container
 
                 try:
-                    container.run()
+                    # stream_close() may have been called before there was a container
+                    if not self._stream_stop.is_set():
+                        container.run()
                 except Exception:
                     if not self._stream_stop.is_set():
-                        _LOGGER.exception("AMQP stream connection failed")
+                        raise
                 finally:
                     self._stream_container = None
 
             self._stream_thread = asyncio.create_task(asyncio.to_thread(run_container))
 
             await self._stream_thread
+
+            if not self._stream_stop.is_set():
+                error = handler.error or "Connection closed by the server"
+                raise ConnectionError(self.zaptec.redact(error))
 
         finally:
             self._stream_container = None
