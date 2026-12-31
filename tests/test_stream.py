@@ -27,6 +27,7 @@ def _handler(
     """Build a stream handler. Must be called from a running event loop."""
     return ZaptecStreamHandler(
         host="host.example",
+        port=1234,
         username="user",
         password="secret",  # noqa: S106
         topic="topic",
@@ -47,6 +48,7 @@ def _installation() -> Installation:
     inst.live_stream_connection_details = AsyncMock(  # type: ignore[method-assign]
         return_value={
             "Host": "host.example",
+            "Port": 1234,
             "Username": "user",
             "Password": "secret",
             "Topic": "topic",
@@ -54,6 +56,21 @@ def _installation() -> Installation:
         }
     )
     return inst
+
+
+@pytest.mark.asyncio
+async def test_stream_main_uses_the_port_from_zaptec(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The port comes from the connection details."""
+    ports = []
+
+    def run(handler: ZaptecStreamHandler) -> None:
+        ports.append(handler.port)
+        raise ConnectionError
+
+    _fake_container(monkeypatch, run)
+    with pytest.raises(ConnectionError):
+        await _installation().stream_main()
+    assert ports == [1234]
 
 
 def _fake_container(
@@ -73,6 +90,7 @@ async def test_connects_with_password_login_and_without_reconnect() -> None:
     event = Mock()
     _handler().on_start(event)
     kwargs = event.container.connect.call_args.kwargs
+    assert kwargs["url"] == "amqps://host.example:1234"
     assert kwargs["user"] == "user"
     assert kwargs["password"] == "secret"  # noqa: S105
     assert kwargs["allowed_mechs"] == "PLAIN"

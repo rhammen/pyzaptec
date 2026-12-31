@@ -108,6 +108,7 @@ class ZaptecStreamHandler(MessagingHandler):
     def __init__(
         self,
         host: str,
+        port: int,
         username: str,
         password: str,
         topic: str,
@@ -120,6 +121,7 @@ class ZaptecStreamHandler(MessagingHandler):
         super().__init__()
 
         self.host = host
+        self.port = port
         self.username = username
         self.password = password
         self.topic = topic
@@ -139,7 +141,7 @@ class ZaptecStreamHandler(MessagingHandler):
         ssl_domain.set_peer_authentication(SSLDomain.VERIFY_PEER)
 
         self.connection = event.container.connect(
-            url=f"amqps://{self.host}:5671",
+            url=f"amqps://{self.host}:{self.port}",
             user=self.username,
             password=self.password,
             # Azure also offers EXTERNAL, which Proton prefers but ignores the credentials
@@ -629,8 +631,9 @@ class Installation(ZaptecBase):
 
             _LOGGER.debug(
                 "Connecting to amqp using "
-                "Endpoint=amqps://%s:5671/;Username=********;Password=********",
+                "Endpoint=amqps://%s:%s/;Username=********;Password=********",
                 conf["Host"],
+                conf["Port"],
             )
 
             # Process messages on the asyncio event loop.
@@ -658,6 +661,7 @@ class Installation(ZaptecBase):
 
             handler = ZaptecStreamHandler(
                 host=conf["Host"],
+                port=conf["Port"],
                 username=conf["Username"],
                 password=conf["Password"],
                 topic=conf["Topic"],
