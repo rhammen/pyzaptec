@@ -97,6 +97,17 @@ async def test_connects_with_password_login_and_without_reconnect() -> None:
     assert kwargs["reconnect"] is False
 
 
+@pytest.mark.asyncio
+async def test_verifies_the_hostname_of_the_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The credentials are only sent to a server with a certificate for the host."""
+    ssl_domain = Mock()
+    monkeypatch.setattr("pyzaptec.api.SSLDomain", ssl_domain)
+    _handler().on_start(Mock())
+    ssl_domain.return_value.set_peer_authentication.assert_called_once_with(
+        ssl_domain.VERIFY_PEER_NAME
+    )
+
+
 @pytest.mark.parametrize(
     ("address", "calls"),
     [

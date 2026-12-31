@@ -138,7 +138,7 @@ class ZaptecStreamHandler(MessagingHandler):
         """Establish the AMQP connection and create the receiver."""
 
         ssl_domain = SSLDomain(SSLDomain.MODE_CLIENT)
-        ssl_domain.set_peer_authentication(SSLDomain.VERIFY_PEER)
+        ssl_domain.set_peer_authentication(SSLDomain.VERIFY_PEER_NAME)
 
         self.connection = event.container.connect(
             url=f"amqps://{self.host}:{self.port}",
